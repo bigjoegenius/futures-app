@@ -55,8 +55,9 @@ SNAP_DIR="/tmp/mac-sync-snap"
 #   nba/nfl/mlb — sibling sport-prop engines (unique snapshot names, local file keeps that name)
 #   swing    — crypto-swing-lab 🌊 Swing Lab paper books (DB-driven book list)
 #   apex     — apex-trader 🚀 one aggressive multi-sleeve $10k book (its deploy.sh EXCLUDES apex.db*: this mirror writes into the source dir)
-DB_NAMES=(futures crypto catalyst options etf forex fable pumpfun lab wnba nba nfl mlb wnba_data nba_data nfl_data mlb_data srot swing apex swish)
-DB_FILES=(futures.db prices.db catalyst.db options.db etf.db forex.db fable.db pumpfun.db lab.db props.db nba_props.db nfl_props.db mlb_props.db wnba_gamelogs.db nba_gamelogs.db nfl_gamelogs.db mlb_gamelogs.db srot.db swing.db apex.db swish.db)
+#   swish / swish_bots — swishpicks 🏀 engine DB and its $10k paper-bots DB (2026-11-15; both into swishpicks/data)
+DB_NAMES=(futures crypto catalyst options etf forex fable pumpfun lab wnba nba nfl mlb wnba_data nba_data nfl_data mlb_data srot swing apex swish swish_bots)
+DB_FILES=(futures.db prices.db catalyst.db options.db etf.db forex.db fable.db pumpfun.db lab.db props.db nba_props.db nfl_props.db mlb_props.db wnba_gamelogs.db nba_gamelogs.db nfl_gamelogs.db mlb_gamelogs.db srot.db swing.db apex.db swish.db swish_bots.db)
 DB_REMOTE=(
     /home/joe/futures-app/futures.db
     /home/joe/crypto-app/prices.db
@@ -79,6 +80,7 @@ DB_REMOTE=(
     /home/joe/crypto-swing-lab/swing.db
     /home/joe/apex-trader/apex.db
     /home/joe/swishpicks/data/swish.db
+    /home/joe/swishpicks/data/swish_bots.db
 )
 FABLE_DIR="$HOME/trading/fable-trader"
 PUMPFUN_DIR="$HOME/trading/pumpfun-trader"
@@ -91,7 +93,7 @@ SROT_DIR="$HOME/trading/sector-rotation"
 SWING_DIR="$HOME/trading/crypto-swing-lab"
 APEX_DIR="$HOME/trading/apex-trader"
 SWISH_DIR="$HOME/trading/swishpicks/data"   # swishpicks 🏀 engine DB only (kalshi_nba.db is ~2 GB and stays on the server)
-DB_DEST=("$LOCAL_DIR" "$CRYPTO_DIR" "$CATALYST_DIR" "$OPTIONS_DIR" "$ETF_DIR" "$FOREX_DIR" "$FABLE_DIR" "$PUMPFUN_DIR" "$LAB_DIR" "$WNBA_DIR" "$NBA_DIR" "$NFL_DIR" "$MLB_DIR" "$WNBA_DIR/data" "$NBA_DIR/data" "$NFL_DIR/data" "$MLB_DIR/data" "$SROT_DIR" "$SWING_DIR" "$APEX_DIR" "$SWISH_DIR")
+DB_DEST=("$LOCAL_DIR" "$CRYPTO_DIR" "$CATALYST_DIR" "$OPTIONS_DIR" "$ETF_DIR" "$FOREX_DIR" "$FABLE_DIR" "$PUMPFUN_DIR" "$LAB_DIR" "$WNBA_DIR" "$NBA_DIR" "$NFL_DIR" "$MLB_DIR" "$WNBA_DIR/data" "$NBA_DIR/data" "$NFL_DIR/data" "$MLB_DIR/data" "$SROT_DIR" "$SWING_DIR" "$APEX_DIR" "$SWISH_DIR" "$SWISH_DIR")
 
 # Reverse push (Mac → adamserver): the public viewer's Reports tab serves
 # stock dossiers + publishable reports that are GENERATED on this Mac. Source

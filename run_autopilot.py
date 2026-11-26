@@ -39,7 +39,7 @@ except Exception:
 
 from futures_config import DB_PATH, FUTURES
 from market_analyzer import load_bars, get_market_overview, generate_hourly_report_with_ai, STRATEGIES
-from strategy_engine import StrategyEngine, TradeReport, CONTRACT_SPECS, DEFAULT_STRATEGIES
+from strategy_engine import StrategyEngine, TradeReport, CONTRACT_SPECS, DEFAULT_STRATEGIES, Position
 from autopilot import AutoPilot
 # Shared module lives at ~/trading/trading_core/ — one level above this app folder
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -103,6 +103,9 @@ def _email_recipient() -> str | None:
 
 
 def send_email(subject: str, body: str) -> None:
+    if os.environ.get("EMAIL_DELIVERABLES", "1") == "0":
+        log("deliverable email muted (EMAIL_DELIVERABLES=0)")
+        return
     user = os.environ.get("GMAIL_USER")
     pw   = os.environ.get("GMAIL_APP_PASSWORD")
     to   = _email_recipient()
@@ -166,6 +169,47 @@ def _save_trade_log(engine: StrategyEngine, portfolio: str) -> None:
             json.dump(kept, f, indent=2)
     except Exception as e:
         log(f"trade_log.json write failed: {e}")
+
+
+def _restore_open_positions(engine: StrategyEngine, portfolio: str) -> None:
+    """Rehydrate this portfolio's open positions from trade_log.json so a
+    restart doesn't vaporize them — the engine starts empty and the next
+    _save_trade_log() would otherwise erase the still-open rows."""
+    try:
+        if not os.path.exists(TRADE_LOG_JSON):
+            return
+        with open(TRADE_LOG_JSON) as f:
+            saved = json.loads(f.read() or "[]")
+    except Exception as e:
+        log(f"position recovery: trade_log.json unreadable ({e}) — starting flat")
+        return
+    for t in saved:
+        if t.get("portfolio") != portfolio or t.get("status") != "open":
+            continue
+        try:
+            sym = str(t["symbol"])
+            engine.positions[sym] = Position(
+                symbol=sym, strategy=str(t.get("strategy") or ""),
+                direction=str(t.get("direction") or "long"),
+                entry_price=float(t["entry_price"]),
+                stop_price=float(t["stop_price"]),
+                target_price=float(t["target_price"]),
+                contracts=float(t.get("contracts") or t.get("num_contracts") or 1),
+                entry_time=str(t.get("entry_time") or ""),
+                atr_at_entry=float(t.get("atr_at_entry") or 0.0),
+                confidence=t.get("confidence"),
+                confidence_source=str(t.get("confidence_source") or ""))
+            if engine.risk is not None:
+                m = MICRO_SPECS.get(sym)
+                pv = m.point_value if m else CONTRACT_SPECS.get(sym, {}).get("point_value", 0.0)
+                engine.risk.record_open(
+                    symbol=sym,
+                    notional=float(t["entry_price"]) * pv
+                    * float(t.get("contracts") or t.get("num_contracts") or 1))
+            log(f"[{portfolio}] recovered open {t.get('direction')} {sym} @ "
+                f"{float(t['entry_price']):.2f} (stop {float(t['stop_price']):.2f})")
+        except Exception as e:
+            log(f"[{portfolio}] position recovery failed: {e}")
 
 
 # ─── Live price fetch ──────────────────────────────────────────────────
@@ -248,6 +292,8 @@ class StrategyWorker(threading.Thread):
         self.engine = engine
         self.portfolio = portfolio
         self.stop_event = stop_event
+        # Adaptive shadow book evaluates DAILY bars; all others use 1h.
+        self.timeframe = "1d" if portfolio == "adaptive" else "1h"
     def run(self):
         time.sleep(10)
         while not self.stop_event.is_set():
@@ -256,15 +302,18 @@ class StrategyWorker(threading.Thread):
                     continue
                 if TRADE_SYMBOLS_ALLOWLIST is not None and sym not in TRADE_SYMBOLS_ALLOWLIST:
                     continue
-                df = load_bars(sym, "1h", 300)
+                df = load_bars(sym, self.timeframe, 300)
                 if df is None:
                     continue
                 try:
                     live = fetch_live_price(sym)
-                    self.engine.step(sym, df, timeframe="1h", live_price=live)
+                    self.engine.step(sym, df, timeframe=self.timeframe, live_price=live)
                 except Exception as e:
                     log(f"[{self.portfolio}] strategy step {sym} error: {e}")
             _save_trade_log(self.engine, self.portfolio)
+            # Hourly book equity snapshot — without this the BOTs day-P&L
+            # for autopilot/static_all can never render (stale baseline).
+            self.engine.record_equity_snapshot()
             for _ in range(STEP_INTERVAL_SEC):
                 if self.stop_event.is_set():
                     break
@@ -434,8 +483,9 @@ def main():
     ap.add_argument("--balance", type=float, default=10_000.0)
     ap.add_argument("--risk", default="moderate", choices=["conservative", "moderate", "aggressive"])
     ap.add_argument("--portfolio", default="autopilot",
-                    choices=["autopilot", "static_all"],
-                    help="autopilot = Claude-gated strategies; static_all = all strategies always on")
+                    choices=["autopilot", "static_all", "adaptive"],
+                    help="autopilot = Claude-gated strategies; static_all = all strategies always on; "
+                         "adaptive = daily regime/direction-gated trend whitelist (shadow book)")
     ap.add_argument("--ai-interval", type=int, default=AUTOPILOT_INTERVAL_SEC)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
@@ -477,8 +527,14 @@ def main():
 
     on_open, on_close = _make_callbacks(args.portfolio)
 
-    # Static: all 28 strategies enabled; AutoPilot: let AI decide (start with all)
-    initial_enabled = list(DEFAULT_STRATEGIES) if args.portfolio == "static_all" else list(DEFAULT_STRATEGIES)
+    # Static / AutoPilot start from all strategies; the adaptive shadow book
+    # trades only the validated daily trend whitelist (per-market proven).
+    ADAPTIVE_WHITELIST = ["ema_cross", "donchian_20", "donchian_55",
+                          "liquidity_sweep_reclaim", "macd_momentum"]
+    if args.portfolio == "adaptive":
+        initial_enabled = list(ADAPTIVE_WHITELIST)
+    else:
+        initial_enabled = list(DEFAULT_STRATEGIES)
 
     # ── Guarded mode for the autopilot portfolio ──
     # The autopilot routes every trade through a Schwab-realistic PaperBroker
@@ -509,6 +565,26 @@ def main():
         )
         log(f"GUARDED mode: micros-only, regulator active, "
             f"5%/day + 12% drawdown halts, 1 position per correlation bucket")
+    elif args.portfolio == "adaptive":
+        broker = PaperBroker(
+            starting_equity=args.balance, asset_class="futures",
+            allow_full_size_futures=False,
+        )
+        risk = RiskRegulator(
+            starting_equity=args.balance,
+            limits=RiskLimits(
+                max_daily_loss_pct=5.0,
+                max_drawdown_pct=12.0,
+                max_concurrent_positions=4,
+                max_bucket_position_count=1,
+                post_stop_cooldown_bars=1,    # DAILY bars — keep it tradeable
+                post_target_cooldown_bars=0,
+                strategy_loss_streak_limit=4,
+                strategy_streak_cooldown_bars=3,
+            ),
+        )
+        log("ADAPTIVE shadow book: daily timeframe + EMA50/200 regime/direction "
+            "gate + trend whitelist; micros-only guarded")
     else:
         log(f"STATIC mode (unguarded): all {len(initial_enabled)} strategies "
             f"always on, fractional contracts allowed for data collection only")
@@ -520,10 +596,12 @@ def main():
         on_trade_closed=on_close,
         broker=broker,
         risk=risk,
-        guarded=(args.portfolio == "autopilot"),
+        guarded=(args.portfolio in ("autopilot", "adaptive")),
         portfolio_tag=args.portfolio,
+        adaptive=(args.portfolio == "adaptive"),
     )
     _wire_engine_open_callback(engine, on_open)
+    _restore_open_positions(engine, args.portfolio)
 
     stop_event = threading.Event()
 

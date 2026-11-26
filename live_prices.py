@@ -293,6 +293,9 @@ def main():
     conn.close()
     create_database()
     conn = sqlite3.connect(DB_PATH)
+    # futures.db is shared with the engines + hourly collector; their write
+    # bursts can hold the lock past sqlite's 5s default.
+    conn.execute("PRAGMA busy_timeout = 30000")
 
     print(f"Polling {len(symbols)} contracts every {args.interval}s via Schwab")
     print("-" * 55)
@@ -301,8 +304,15 @@ def main():
         while True:
             ts = datetime.now().strftime("%H:%M:%S")
             print(f"[{ts}] fetching...")
-            ok = poll_once(symbols, conn, verbose=not args.quiet)
-            print(f"[{ts}] {ok}/{len(symbols)} updated")
+            try:
+                ok = poll_once(symbols, conn, verbose=not args.quiet)
+                print(f"[{ts}] {ok}/{len(symbols)} updated")
+            except sqlite3.OperationalError as e:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print(f"[{ts}] skipped cycle (db busy): {e}")
             if args.once:
                 break
             time.sleep(args.interval)

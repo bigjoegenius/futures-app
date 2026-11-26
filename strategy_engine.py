@@ -48,7 +48,8 @@ from trading_core.sessions import (
     strategy_allowed_now, is_near_expiry, session_slippage_multiplier,
 )
 from trading_core.futures_specs import (
-    get_spec as get_micro_or_full_spec, MICRO_SPECS, micro_equivalent,
+    get_spec as get_micro_or_full_spec, MICRO_SPECS, FULL_SPECS,
+    micro_equivalent, is_micro as is_micro_sym,
 )
 from trading_core.walkforward_gate import WalkforwardGate
 
@@ -148,6 +149,11 @@ class Position:
     atr_at_entry: float
     confidence: Optional[float] = None
     confidence_source: str = ""
+    # [2026-09-06 F1] Highest/lowest price seen AFTER the fill while the entry
+    # bar is still forming. Same-bar exit checks read these instead of the
+    # bar's own high/low, which include ticks from before the position existed.
+    post_entry_high: Optional[float] = None
+    post_entry_low: Optional[float] = None
 
 
 class StrategyEngine:
@@ -162,6 +168,9 @@ class StrategyEngine:
         risk: RiskRegulator | None = None,
         guarded: bool = False,
         portfolio_tag: str = "static",
+        adaptive: bool = False,
+        fixed_contracts: int | None = None,
+        regime_gate: bool | None = None,
     ):
         self.balance = float(starting_balance)
         self.starting_balance = float(starting_balance)
@@ -180,6 +189,18 @@ class StrategyEngine:
         self.risk = risk
         self.guarded = bool(guarded or (broker is not None and risk is not None))
         self.portfolio_tag = portfolio_tag
+        # Adaptive (shadow) book: daily timeframe (skips intraday session gating).
+        self.adaptive = bool(adaptive)
+        # EMA50/200 regime/direction gate. Decoupled from `adaptive` so a daily
+        # book can skip session gating WITHOUT forcing the regime filter on
+        # (e.g. a mean-reversion/fade book wants no trend gate). Defaults to
+        # `adaptive` for backward compatibility with the single adaptive book.
+        self._regime_gate = self.adaptive if regime_gate is None else bool(regime_gate)
+        # Fixed-size override (adaptive_multi micro books): when set, the guarded
+        # path trades EXACTLY this many integer contracts per signal instead of
+        # %-risk sizing. This is what makes a $10k micro book actually trade —
+        # %-risk + a daily-ATR stop rounds to 0 micros (the idle-book bug).
+        self.fixed_contracts = int(fixed_contracts) if fixed_contracts else None
         self._block_reasons: dict[str, str] = {}  # diagnostics for the controller
         # Walk-forward gate (~/trading/walkforward_gate.json). Permissive
         # when the file is absent so static engines never get held up.
@@ -195,6 +216,20 @@ class StrategyEngine:
 
     def disable(self, strategy: str) -> None:
         self.enabled.discard(strategy)
+
+    def _regime_allows(self, df, direction: str) -> bool:
+        """Adaptive book: long only in an uptrend, short only in a downtrend
+        (daily EMA50 vs EMA200). Stays flat with <200 bars or on any error."""
+        try:
+            close = df["close"]
+            if len(close) < 200:
+                return False
+            ema50 = close.ewm(span=50, adjust=False).mean().iloc[-1]
+            ema200 = close.ewm(span=200, adjust=False).mean().iloc[-1]
+        except Exception:
+            return False
+        uptrend = ema50 > ema200
+        return (direction == "long" and uptrend) or (direction == "short" and not uptrend)
 
     # ── Core loop ──────────────────────────────────────────────────────
     def step(self, symbol: str, df: pd.DataFrame, timeframe: str = "1h",
@@ -239,18 +274,50 @@ class StrategyEngine:
         is_new_bar = self._last_entry_bar.get(symbol) != now
 
         pos = self.positions.get(symbol)
+        pos_key, pos_spec = symbol, spec
+        if pos is None and self.guarded:
+            # Guarded mode stores positions under the EXECUTING (micro)
+            # symbol while step() receives the full signal symbol, so the
+            # exit path must also look up the micro key — and manage with
+            # the micro's spec so exits book P&L at the micro point value.
+            exec_sym = self._trade_symbol(symbol)
+            if exec_sym != symbol:
+                pos = self.positions.get(exec_sym)
+                if pos is not None:
+                    pos_key = exec_sym
+                    m = MICRO_SPECS.get(exec_sym)
+                    if m is not None:
+                        pos_spec = {"name": m.name,
+                                    "point_value": m.point_value,
+                                    "tick": m.tick}
         if pos is not None:
             # Check EVERY bar from entry onward, not just the latest. Without
             # this, a position whose TP/SL was hit on any bar other than the
             # current one gets stuck open forever (2026-04-22 phantom-open bug).
-            self._sweep_manage_position(pos, df, spec)
-            if symbol not in self.positions:
+            self._sweep_manage_position(pos, df, pos_spec)
+            if pos_key not in self.positions:
                 pass  # was closed during sweep
             else:
                 # Fallback to last-bar check in case sweep couldn't resolve
                 # (e.g. entry_time not found in df)
-                self._manage_position(pos, high, low, last, now, spec)
-                if symbol in self.positions:
+                if pos.entry_time == now:
+                    # [2026-09-06 F1] The position opened on this still-forming
+                    # bar, whose high/low also cover the minutes BEFORE the
+                    # fill — a pre-entry wick would fake a stop/target hit.
+                    # Judge the entry bar on post-entry ticks only.
+                    px = lp if lp is not None else bar_close
+                    prev_h, prev_l = pos.post_entry_high, pos.post_entry_low
+                    pos.post_entry_high = max(
+                        px, prev_h if prev_h is not None else pos.entry_price)
+                    pos.post_entry_low = min(
+                        px, prev_l if prev_l is not None else pos.entry_price)
+                    if (pos.post_entry_high, pos.post_entry_low) != (prev_h, prev_l):
+                        self._persist_open_position(pos, pos_spec)
+                    self._manage_position(pos, pos.post_entry_high,
+                                          pos.post_entry_low, px, now, pos_spec)
+                else:
+                    self._manage_position(pos, high, low, last, now, pos_spec)
+                if pos_key in self.positions:
                     return
 
         if not is_new_bar:
@@ -286,16 +353,35 @@ class StrategyEngine:
         # one that clears all gates. Unguarded mode takes the top candidate.
         for sid, info in candidates:
             direction = info["direction"].lower()
+            # Adaptive (shadow) book: trade only with the daily regime —
+            # longs in an uptrend, shorts in a downtrend (EMA50 vs EMA200).
+            if self._regime_gate and not self._regime_allows(signal_df, direction):
+                self._block_reasons[f"{symbol}:{sid}"] = "adaptive regime/direction gate"
+                continue
+            # Resolve the EXECUTING symbol up front (full → micro in guarded
+            # mode) so every gate evaluates against what actually trades.
+            exec_symbol = self._trade_symbol(symbol)
             if self.guarded:
-                ok, why = self._guarded_entry_allowed(symbol, sid, direction, now_dt)
+                ok, why = self._guarded_entry_allowed(
+                    exec_symbol, sid, direction, now_dt)
                 if not ok:
-                    self._block_reasons[f"{symbol}:{sid}"] = why
+                    self._block_reasons[f"{exec_symbol}:{sid}"] = why
                     continue
             atr_val = float(info["signals"].get("atr",
                             max(last * 0.01, spec["tick"] * 4)))
             raw_score = float(info.get("score", 0.0))
-            self._open_position(symbol, sid, direction, last, atr_val, now, spec,
-                                raw_score=raw_score)
+            # Swap spec to the executing symbol's so point_value / tick are
+            # correct for the actual contract being filled.
+            exec_spec = spec
+            if exec_symbol != symbol:
+                m = MICRO_SPECS.get(exec_symbol)
+                if m is not None:
+                    exec_spec = {
+                        "name": m.name, "point_value": m.point_value,
+                        "tick": m.tick,
+                    }
+            self._open_position(exec_symbol, sid, direction, last, atr_val,
+                                now, exec_spec, raw_score=raw_score)
             break
 
     @staticmethod
@@ -308,16 +394,39 @@ class StrategyEngine:
         except Exception:
             return datetime.now(timezone.utc)
 
+    def _trade_symbol(self, signal_symbol: str) -> str:
+        """In guarded (micros-only) mode the autopilot evaluates strategies
+        on full-size symbols (ES=F, NQ=F — where yfinance has 6+ years of
+        history) but EXECUTES on the micro equivalent (MES=F, MNQ=F) so the
+        $10k account can survive overnight. The micro tracks the full-size
+        1:1 in price; only the point value (and therefore the margin and
+        PnL math) differs.
+
+        Static (unguarded) mode trades the symbol as given — no translation.
+        """
+        if not self.guarded:
+            return signal_symbol
+        if is_micro_sym(signal_symbol):
+            return signal_symbol
+        eq = micro_equivalent(signal_symbol)
+        return eq or signal_symbol
+
     def _guarded_entry_allowed(self, symbol: str, strategy: str,
                                 direction: str, ts: datetime) -> tuple[bool, str]:
         """Run a candidate through every gate. Returns (allowed, reason).
+
+        Note: `symbol` here is the SIGNAL symbol (ES=F). Gates evaluate
+        against the symbol that will actually trade (MES=F when guarded),
+        because correlation buckets, walk-forward approval, and the
+        per-symbol cooldown all key off the executing symbol.
 
         Order of cheap-checks-first:
           1. Live-blocked strategy list (free)
           2. Session gating (free)
           3. Expiry gating (free)
-          4. Risk regulator (cheap)
-          5. Broker buying-power (touched by submit())
+          4. Walk-forward gate (cheap)
+          5. Risk regulator (cheap)
+          6. Broker buying-power (touched by submit())
         """
         # 1. Permanent live-block list
         if strategy in LIVE_BLOCKED_STRATEGIES:
@@ -335,10 +444,12 @@ class StrategyEngine:
             if not ok:
                 return False, f"walk-forward gate: {why}"
 
-        # 2. Session gating
-        allowed_now, why_session = strategy_allowed_now(strategy, ts)
-        if not allowed_now:
-            return False, why_session
+        # 2. Session gating — skipped for the adaptive (daily) book, whose
+        # entries key off daily-bar timestamps, not intraday sessions.
+        if not self.adaptive:
+            allowed_now, why_session = strategy_allowed_now(strategy, ts)
+            if not allowed_now:
+                return False, why_session
 
         # 3. Expiry gating — block new entries within 5 days of front-month roll
         if is_near_expiry(symbol, ts, threshold_days=5):
@@ -401,7 +512,13 @@ class StrategyEngine:
 
         # ── Guarded mode: route through the broker. Integer contracts only.
         if self.guarded and self.broker is not None:
-            qty = round_qty_futures(contracts_raw)
+            if self.fixed_contracts is not None:
+                # adaptive_multi micro books: trade a fixed integer size so the
+                # book actually fires (per-trade risk = stop_dist*pv, bounded at
+                # the portfolio level by the RiskRegulator DD / daily-loss halts).
+                qty = self.fixed_contracts
+            else:
+                qty = round_qty_futures(contracts_raw)
             if qty <= 0:
                 # Sub-1-contract risk on this signal — skip rather than fake a
                 # fractional fill that Schwab will never accept.
@@ -466,6 +583,8 @@ class StrategyEngine:
         """Write the open position to trade_log.json immediately on open,
         so a process crash between open and close doesn't lose the trade.
         Closed trades overwrite this entry via _persist_trade."""
+        if os.environ.get("BACKTEST_MODE") == "1":
+            return
         try:
             log = []
             if os.path.exists(TRADE_LOG_PATH):
@@ -486,6 +605,10 @@ class StrategyEngine:
                 "target_price": pos.target_price, "contracts": pos.contracts,
                 "atr_at_entry": pos.atr_at_entry, "confidence": pos.confidence,
                 "confidence_source": pos.confidence_source, "status": "open",
+                # [2026-09-06 F1] carried so a restart during the entry bar
+                # keeps the post-entry extremes instead of losing them.
+                "post_entry_high": pos.post_entry_high,
+                "post_entry_low": pos.post_entry_low,
                 "portfolio": self.portfolio_tag,
             })
             with open(TRADE_LOG_PATH, "w") as f:
@@ -556,16 +679,30 @@ class StrategyEngine:
                 self._close_position(pos, pos.target_price, ts, "target", spec)
                 return
 
-    def close_all(self, reason: str = "manual") -> None:
-        """Force-close every open position at its last known price."""
+    def close_all(self, reason: str = "manual", prices: dict | None = None,
+                  ts: str | None = None) -> None:
+        """Force-close every open position.
+
+        `prices` ({symbol: price}) wins — backtests pass the final bar's close
+        so the end-of-test exit is priced inside the test window. Otherwise
+        the last known price (latest_prices, then the newest stored bar).
+        Fixed 2026-10-10: this used `load_bars(sym, "1h", 5) or ...`, which was
+        always None on the DB path (load_bars needs >= 30 rows) and raised
+        "truth value of a DataFrame is ambiguous" on the Schwab path, so the
+        end-of-test close never happened.
+        """
         for sym, pos in list(self.positions.items()):
-            df = load_bars(sym, "1h", 5) or load_bars(sym, "1d", 5)
-            if df is None or df.empty:
-                continue
-            last = float(df["close"].iloc[-1])
             spec = CONTRACT_SPECS.get(sym)
-            if spec:
-                self._close_position(pos, last, datetime.now(timezone.utc).isoformat(), reason, spec)
+            if not spec:
+                continue
+            px = (prices or {}).get(sym)
+            if px is None:
+                px = _last_known_price(sym)
+            if px is None:
+                print(f"[strategy_engine] close_all: no price for {sym}, left open")
+                continue
+            self._close_position(pos, float(px), ts or datetime.now(timezone.utc).isoformat(),
+                                 reason, spec)
 
     def _close_position(self, pos: Position, exit_price: float, ts: str, reason: str, spec: dict):
         if self.guarded and self.broker is not None:
@@ -666,6 +803,10 @@ class StrategyEngine:
 
     # ── Persistence ────────────────────────────────────────────────────
     def _persist_trade(self, tr: TradeReport) -> None:
+        # Backtests reuse this engine — never let them write into the live
+        # `trades` table (see backtest_all.py which sets BACKTEST_MODE=1).
+        if os.environ.get("BACKTEST_MODE") == "1":
+            return
         # SQLite
         try:
             conn = sqlite3.connect(DB_PATH)
@@ -678,16 +819,20 @@ class StrategyEngine:
                 conn.execute("ALTER TABLE trades ADD COLUMN confidence_source TEXT")
             except sqlite3.OperationalError:
                 pass
+            try:
+                conn.execute("ALTER TABLE trades ADD COLUMN book TEXT")
+            except sqlite3.OperationalError:
+                pass
             conn.execute("""
                 INSERT INTO trades (symbol, strategy, direction, entry_time, entry_price,
                                     exit_time, exit_price, stop_price, target_price,
                                     contracts, pnl_dollars, pnl_pct, fees, exit_reason, status,
-                                    confidence, confidence_source)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                    confidence, confidence_source, book)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, (tr.symbol, tr.strategy, tr.direction, tr.entry_time, tr.entry_price,
                   tr.exit_time, tr.exit_price, tr.stop_price, tr.target_price,
                   tr.contracts, tr.pnl_dollars, tr.pnl_pct, tr.fees, tr.exit_reason, tr.status,
-                  tr.confidence, tr.confidence_source))
+                  tr.confidence, tr.confidence_source, self.portfolio_tag))
             conn.commit()
             conn.close()
         except Exception as e:
@@ -736,6 +881,61 @@ class StrategyEngine:
             for p in self.positions.values()
         ]
 
+    def record_equity_snapshot(self, min_interval_sec: int = 3600) -> None:
+        """Persist a point-in-time equity snapshot for this book so the public
+        viewer can chart per-book equity curves (mirrors the crypto/options
+        books). Throttled to once per `min_interval_sec` per engine, with the
+        first call always recorded so a fresh book shows its $10k start. No-op
+        under BACKTEST_MODE so replays never touch the live table."""
+        if os.environ.get("BACKTEST_MODE") == "1":
+            return
+        now = datetime.now(timezone.utc)
+        last = getattr(self, "_last_snap_dt", None)
+        if last is not None and (now - last).total_seconds() < min_interval_sec:
+            return
+        try:
+            total_pnl = sum(t.pnl_dollars for t in self.closed)
+            total_pnl_pct = (total_pnl / self.starting_balance * 100) if self.starting_balance else 0.0
+            conn = sqlite3.connect(DB_PATH, timeout=5)
+            conn.execute("PRAGMA busy_timeout=3000")
+            # Defensive create so a not-yet-migrated DB doesn't crash the book.
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS equity_snapshots (
+                    book TEXT NOT NULL, ts TEXT NOT NULL, balance REAL NOT NULL,
+                    total_pnl REAL, total_pnl_pct REAL, open_positions INTEGER,
+                    PRIMARY KEY (book, ts)
+                )
+            """)
+            conn.execute(
+                "INSERT OR REPLACE INTO equity_snapshots "
+                "(book, ts, balance, total_pnl, total_pnl_pct, open_positions) "
+                "VALUES (?,?,?,?,?,?)",
+                (self.portfolio_tag, now.isoformat(), self.balance,
+                 total_pnl, total_pnl_pct, len(self.positions)),
+            )
+            conn.commit()
+            conn.close()
+            self._last_snap_dt = now
+        except Exception as e:
+            print(f"[strategy_engine] equity snapshot failed: {e}")
+
+
+def _last_known_price(symbol: str) -> Optional[float]:
+    """Latest live quote, else the newest stored bar's close (1h, then 1d)."""
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        row = conn.execute("SELECT last FROM latest_prices WHERE symbol=?", (symbol,)).fetchone()
+        conn.close()
+        if row and row[0] is not None:
+            return float(row[0])
+    except sqlite3.Error:
+        pass
+    for tf in ("1h", "1d"):
+        df = load_bars(symbol, tf, 30)
+        if df is not None and not df.empty:
+            return float(df["close"].iloc[-1])
+    return None
+
 
 # ─── Simple backtest / test harness ─────────────────────────────────────
 def backtest_symbol(symbol: str, timeframe: str = "1d", bars: int = 500,
@@ -756,7 +956,9 @@ def backtest_symbol(symbol: str, timeframe: str = "1d", bars: int = 500,
     for i in range(60, len(df)):
         sub = df.iloc[: i + 1].copy()
         eng.step(symbol, sub, timeframe=timeframe)
-    eng.close_all("end_of_test")
+    # Close anything still open at the LAST bar of the test (not today's price).
+    eng.close_all("end_of_test", prices={symbol: float(df["close"].iloc[-1])},
+                  ts=df["datetime"].iloc[-1].isoformat())
     rep = eng.get_session_report()
     rep["trades_detail"] = [asdict(t) for t in eng.closed]
     return rep
@@ -771,6 +973,9 @@ def main():
     args = ap.parse_args()
 
     if args.test:
+        # A test run must never write into the live trades/equity tables
+        # (_persist_trade and the snapshot writer honor this flag).
+        os.environ["BACKTEST_MODE"] = "1"
         print(f"Backtesting {args.symbol} {args.timeframe} ({args.bars} bars)")
         rep = backtest_symbol(args.symbol, args.timeframe, args.bars)
         for k, v in rep.items():

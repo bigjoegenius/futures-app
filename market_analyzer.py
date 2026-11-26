@@ -28,6 +28,16 @@ import pandas as pd
 
 from futures_config import DB_PATH, FUTURES
 
+import time as _time
+# Live futures data via Schwab (real OHLC); falls back to the yfinance-backed DB
+# for backtests and any symbol Schwab doesn't serve. See schwab_futures.py.
+try:
+    import schwab_futures as _schwab_fut
+except Exception:
+    _schwab_fut = None
+_SCHWAB_BARS_CACHE: dict = {}
+_SCHWAB_BARS_TTL = 60.0
+
 
 # ─── Strategy catalog ───────────────────────────────────────────────────
 STRATEGIES = {
@@ -350,13 +360,20 @@ def vwap(df: pd.DataFrame) -> pd.Series:
 
 
 # ─── Data loader ────────────────────────────────────────────────────────
-def load_bars(symbol: str, timeframe: str = "1h", limit: int = 300) -> Optional[pd.DataFrame]:
-    """Load the most recent `limit` bars for one symbol/timeframe."""
+def _load_bars_db(symbol: str, timeframe: str = "1h", limit: int = 300) -> Optional[pd.DataFrame]:
+    """Load the most recent `limit` bars from the local DB (yfinance-sourced).
+
+    1d only: weekend-dated rows are skipped (2026-10-10) — yfinance's forming
+    Sunday-evening Globex bar used to be stored as a fake Sunday session; the
+    writer now refuses them, this is the reader-side guard. Never apply it to
+    intraday timeframes (Sunday 18:00+ ET intraday bars are real)."""
+    weekend = ("AND CAST(strftime('%w', datetime) AS INTEGER) BETWEEN 1 AND 5 "
+               if timeframe == "1d" else "")
     try:
         conn = sqlite3.connect(DB_PATH)
         df = pd.read_sql_query(
             "SELECT datetime, open, high, low, close, volume FROM candles "
-            "WHERE symbol = ? AND timeframe = ? "
+            "WHERE symbol = ? AND timeframe = ? " + weekend +
             "ORDER BY datetime DESC LIMIT ?",
             conn, params=(symbol, timeframe, limit),
         )
@@ -368,6 +385,37 @@ def load_bars(symbol: str, timeframe: str = "1h", limit: int = 300) -> Optional[
     df = df.iloc[::-1].reset_index(drop=True)  # oldest first
     df["datetime"] = pd.to_datetime(df["datetime"])
     return df
+
+
+def load_bars(symbol: str, timeframe: str = "1h", limit: int = 300) -> Optional[pd.DataFrame]:
+    """Most recent `limit` bars for one symbol/timeframe.
+
+    LIVE: prefer Schwab real OHLC (ES/NQ etc.), cached briefly and converted to
+    tz-naive Eastern to match the DB's convention (so session gating + indicators
+    stay consistent). BACKTEST (BACKTEST_MODE=1) or unsupported symbols fall back
+    to the yfinance-backed DB; any Schwab hiccup also falls back to the DB.
+    """
+    if os.environ.get("BACKTEST_MODE") == "1" or _schwab_fut is None or not _schwab_fut.available(symbol):
+        return _load_bars_db(symbol, timeframe, limit)
+    try:
+        key = (symbol, timeframe)
+        now = _time.time()
+        cached = _SCHWAB_BARS_CACHE.get(key)
+        if cached is not None and (now - cached[0]) < _SCHWAB_BARS_TTL and len(cached[1]) >= limit:
+            df = cached[1]
+        else:
+            df = _schwab_fut.get_candles(symbol, timeframe, max(limit, 400))
+            if df is not None and not df.empty:
+                df = df.copy()
+                # UTC -> Eastern -> tz-naive, matching the yfinance DB convention.
+                df["datetime"] = (pd.to_datetime(df["datetime"], utc=True)
+                                  .dt.tz_convert("America/New_York").dt.tz_localize(None))
+                _SCHWAB_BARS_CACHE[key] = (now, df)
+        if df is None or len(df) < 30:
+            return _load_bars_db(symbol, timeframe, limit)
+        return df.tail(limit).reset_index(drop=True)
+    except Exception:
+        return _load_bars_db(symbol, timeframe, limit)
 
 
 # ─── Event fixtures ─────────────────────────────────────────────────────

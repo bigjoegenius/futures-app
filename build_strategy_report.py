@@ -252,7 +252,7 @@ def section_fees(doc):
     doc.add_paragraph(
         f"Assumed per-side commission: ${FEE_PER_CONTRACT_PER_SIDE:.2f}/contract. "
         f"Slippage: {SLIPPAGE_TICKS} tick against fill on entry and exit. "
-        "These are approximations for CME futures via retail brokers (Apex, NinjaTrader, TopStep, etc.)."
+        "These are approximations for CME futures via a retail broker (Schwab — Joe's broker; per-side commissions vary elsewhere)."
     )
     doc.add_paragraph().add_run(
         "Futures vs crypto — important distinction: futures have NO funding rate. "

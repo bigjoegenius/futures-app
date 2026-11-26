@@ -197,6 +197,9 @@ def generate_analysis(snap: dict) -> tuple[str, str]:
 
 
 def send_email(subject: str, body: str) -> bool:
+    if os.environ.get("EMAIL_DELIVERABLES", "1") == "0":
+        log("deliverable email muted (EMAIL_DELIVERABLES=0)")
+        return False
     user = os.environ.get("GMAIL_USER", "")
     pw = os.environ.get("GMAIL_APP_PASSWORD", "")
     if not (user and pw and ANALYZER_RECIPIENT):

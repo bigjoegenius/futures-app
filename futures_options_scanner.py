@@ -61,27 +61,34 @@ COOLDOWN_HOURS = 4
 
 MAX_TRADE_COST = 500
 
-# For gold, use GLD ETF options on Schwab (much easier than CME futures options).
-# GLD price ≈ gold_price / 10. Strike intervals: $1 near ATM, $5 further out.
-# 1 GLD contract = 100 shares = ~10 oz gold exposure (same as MGC micro futures).
-#
-# For ES/NQ, keep CME futures options (Joe's Apex futures account).
+# All three signals are TRADED as Schwab EQUITY options on the matching ETF —
+# far simpler (and easier to get approved for) than CME futures options, and the
+# ETF tracks the same index/commodity the futures signal fired on:
+#   ES=F → SPY  (SPY ≈ S&P 500 ÷ 10)
+#   NQ=F → QQQ  (QQQ ≈ Nasdaq 100 ÷ 41 — ratio drifts, sanity-check vs live)
+#   GC=F → GLD  (GLD ≈ gold ÷ 10)
+# Each ETF option is 100 shares/contract. etf_ratio converts the futures price +
+# ATR into ETF terms so the suggested strike/premium land in the right ballpark.
 OPTIONS_UNDERLYING = {
     "ES=F": {
-        "name": "E-mini S&P 500", "options_root": "ES", "exchange": "CME",
-        "multiplier": 50, "std_expirations": "Mon/Wed/Fri weeklies + monthly",
-        "micro_root": "MES", "micro_multiplier": 5,
-        "micro_note": "Micro E-mini S&P (MES) = 1/10th the size",
-        "broker": "Apex Trading (futures)",
-        "uses_etf_proxy": False,
+        "name": "S&P 500 (via SPY ETF)", "options_root": "SPY", "exchange": "NYSE/Schwab",
+        "multiplier": 100, "std_expirations": "daily (Mon-Fri) + monthly",
+        "micro_root": "SPY", "micro_multiplier": 100,  # No micro — SPY option is already small
+        "micro_note": "",
+        "broker": "Schwab (equity options)",
+        "uses_etf_proxy": True,
+        "etf_ratio": 10.0,        # SPY price ≈ S&P 500 ÷ 10
+        "plain_name": "the S&P 500",
     },
     "NQ=F": {
-        "name": "E-mini Nasdaq 100", "options_root": "NQ", "exchange": "CME",
-        "multiplier": 20, "std_expirations": "Mon/Wed/Fri weeklies + monthly",
-        "micro_root": "MNQ", "micro_multiplier": 2,
-        "micro_note": "Micro E-mini Nasdaq (MNQ) = 1/10th the size",
-        "broker": "Apex Trading (futures)",
-        "uses_etf_proxy": False,
+        "name": "Nasdaq 100 (via QQQ ETF)", "options_root": "QQQ", "exchange": "NYSE/Schwab",
+        "multiplier": 100, "std_expirations": "daily (Mon-Fri) + monthly",
+        "micro_root": "QQQ", "micro_multiplier": 100,  # No micro — QQQ option is already small
+        "micro_note": "",
+        "broker": "Schwab (equity options)",
+        "uses_etf_proxy": True,
+        "etf_ratio": 41.0,        # QQQ price ≈ Nasdaq 100 ÷ 41 (drifts; sanity-check vs live)
+        "plain_name": "the Nasdaq 100",
     },
     "GC=F": {
         "name": "Gold (via GLD ETF)", "options_root": "GLD", "exchange": "NYSE/Schwab",
@@ -90,7 +97,8 @@ OPTIONS_UNDERLYING = {
         "micro_note": "",
         "broker": "Schwab (equity options)",
         "uses_etf_proxy": True,
-        "etf_ratio": 10.0,  # GLD price ≈ gold price / 10
+        "etf_ratio": 10.0,        # GLD price ≈ gold price ÷ 10
+        "plain_name": "gold",
     },
 }
 
@@ -157,7 +165,7 @@ def _recommend_option(symbol: str, direction: str, price: float,
         expiry_days = 7
         horizon = "1-2 weeks"
 
-    # For ETF proxies (GLD for gold), convert the futures price + ATR to ETF terms
+    # For ETF proxies (SPY/QQQ/GLD), convert the futures price + ATR to ETF terms
     uses_etf = spec.get("uses_etf_proxy", False)
     if uses_etf:
         ratio = spec["etf_ratio"]
@@ -169,15 +177,12 @@ def _recommend_option(symbol: str, direction: str, price: float,
         work_price = price
         work_atr = atr_val
 
-    # Strike intervals
-    if symbol == "ES=F":
-        interval = 5
-    elif symbol == "NQ=F":
-        interval = 25
-    elif uses_etf:  # GLD
-        interval = 1  # $1 near ATM, $5 further — use $1 for max flexibility
+    # Strike intervals — all three underlyings now trade as Schwab ETF options
+    # (SPY/QQQ/GLD), which list $1 strikes near ATM.
+    if uses_etf:
+        interval = 1  # $1 near ATM (SPY, QQQ, GLD)
     else:
-        interval = 5
+        interval = 5  # raw-futures fallback (no ETF proxy configured)
 
     # Push OTM enough to keep premium affordable. Start slightly OTM and widen
     # if the cost estimate exceeds the budget.
@@ -202,8 +207,8 @@ def _recommend_option(symbol: str, direction: str, price: float,
         if cost_full <= MAX_TRADE_COST:
             break
     else:
-        # Full-size too expensive even far OTM → use micro (futures only; ETF
-        # is already small enough that this branch shouldn't trigger for GLD)
+        # Full-size too expensive even far OTM → use micro (raw-futures only; the
+        # ETF proxies SPY/QQQ/GLD are already small enough to skip this branch)
         use_micro = True
         micro_mult = spec["micro_multiplier"]
         micro_note = spec["micro_note"]
@@ -264,6 +269,8 @@ def _recommend_option(symbol: str, direction: str, price: float,
         "broker": spec.get("broker", ""),
         "uses_etf_proxy": uses_etf,
         "etf_price": round(work_price, 2) if uses_etf else None,
+        "etf_ratio": spec.get("etf_ratio"),
+        "plain_name": spec.get("plain_name", spec["name"]),
         "strategy": strategy,
         "strategy_name": STRATEGIES[strategy]["name"],
         "timeframe": tf,
@@ -277,7 +284,7 @@ def _recommend_option(symbol: str, direction: str, price: float,
 
 def _build_trade_explanation(rec: dict) -> str:
     """Plain-English explanation of what the signal means."""
-    sym_name = "gold" if rec.get("uses_etf_proxy") else rec["underlying_name"]
+    sym_name = rec.get("plain_name") or rec["underlying_name"]
     direction = rec["direction"]
     strat = rec["strategy"]
     tf = rec["timeframe"]
@@ -285,8 +292,11 @@ def _build_trade_explanation(rec: dict) -> str:
 
     etf_note = ""
     if rec.get("uses_etf_proxy"):
-        etf_note = (f" GLD tracks gold's price (1 GLD ≈ gold ÷ 10), so the {ct} "
-                    f"moves the same direction as a gold-futures {ct}.")
+        etf_sym = rec.get("options_root", "the ETF")
+        ratio = rec.get("etf_ratio")
+        ratio_txt = f" (1 share ≈ underlying ÷ {ratio:g})" if ratio else ""
+        etf_note = (f" {etf_sym} is the Schwab ETF that tracks {sym_name}{ratio_txt}, "
+                    f"so this {ct} moves the same direction as the futures signal.")
 
     if strat == "ema_cross":
         if direction == "LONG":
@@ -468,6 +478,9 @@ def _admin_recipient() -> str:
 
 
 def send_alert_email(rec: dict, signal_note: str) -> bool:
+    if os.environ.get("EMAIL_DELIVERABLES", "1") == "0":
+        log("deliverable email muted (EMAIL_DELIVERABLES=0)", "INFO")
+        return False
     user = os.environ.get("GMAIL_USER", "")
     pw = os.environ.get("GMAIL_APP_PASSWORD", "")
     if not user or not pw:
@@ -491,8 +504,18 @@ def send_alert_email(rec: dict, signal_note: str) -> bool:
     # Limit price for the order — pay no more than 10% above estimated premium
     limit_price = round(rec["est_entry_premium"] * 1.10, 2)
 
+    # ETF-proxy line (SPY/QQQ/GLD) — shows the actual Schwab instrument + its
+    # price, since the futures "underlying_price" (e.g. ES 5900) differs from the
+    # ETF strike (e.g. SPY 590).
+    _etf_line = (
+        f"  Trade via: {rec['options_root']} on Schwab ≈ ${rec['etf_price']:,.2f} "
+        f"({rec.get('plain_name', 'underlying')} ÷ {rec['etf_ratio']:g})\n"
+        if rec.get("uses_etf_proxy") and rec.get("etf_price") is not None
+        and rec.get("etf_ratio") else ""
+    )
+
     subject = (
-        f"[FUTURES OPTIONS] BUY {rec['symbol']} {rec['strike']} {ct} "
+        f"[FUTURES OPTIONS] BUY {rec['options_root']} {rec['strike']} {ct} "
         f"({rec['expiry_guide']}) · ${rec['total_cost_est']:.0f} · {score_int}% {tier}"
     )
 
@@ -540,6 +563,7 @@ def send_alert_email(rec: dict, signal_note: str) -> bool:
 
         f"CONTEXT\n{'-'*60}\n"
         f"  Underlying: {rec['underlying_name']} @ ${rec['underlying_price']:,.2f}\n"
+        f"{_etf_line}"
         f"  Daily ATR: ${rec['atr']:.2f} (typical day's range)\n"
         f"  Strategy: {rec['strategy_name']} on {rec['timeframe']} chart\n"
         f"  Signal detail: {signal_note}\n"
@@ -592,6 +616,17 @@ def send_alert_email(rec: dict, signal_note: str) -> bool:
             f'</div>'
         )
 
+    # ETF-proxy chip for the underlying-context line (e.g. "SPY ≈ $590 (÷ 10)")
+    etf_chip = ""
+    if rec.get("uses_etf_proxy") and rec.get("etf_price") is not None:
+        _ratio = rec.get("etf_ratio")
+        _rtxt = f" (÷ {_ratio:g})" if _ratio else ""
+        etf_chip = (
+            f"<span style='color:#8b949e;'> · "
+            f"<b style='color:#e6edf3;'>{html_escape(rec['options_root'])} "
+            f"≈ ${rec['etf_price']:.2f}</b>{_rtxt}</span>"
+        )
+
     html_body = f"""<!DOCTYPE html>
 <html><body style="font-family:-apple-system,Helvetica,Arial,sans-serif;background:#0d1117;color:#e6edf3;padding:20px;margin:0;">
 <div style="max-width:680px;margin:0 auto;background:#161b22;border:1px solid #30363d;border-radius:12px;padding:24px;">
@@ -629,7 +664,7 @@ def send_alert_email(rec: dict, signal_note: str) -> bool:
   <div style="background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:12px 14px;margin-bottom:16px;font-size:13px;">
     <b style="color:#58a6ff;">{rec['symbol']}</b> — {html_escape(rec['underlying_name'])} @ ${rec['underlying_price']:,.2f}
     <span style="color:#8b949e;"> · ATR ${rec['atr']:.2f}</span>
-    {"<span style='color:#8b949e;'> · <b style='color:#e6edf3;'>GLD ≈ $" + f"{rec['etf_price']:.2f}" + "</b> (gold ÷ 10)</span>" if rec.get('uses_etf_proxy') else ""}
+    {etf_chip}
     <br>
     <span style="color:#8b949e;font-size:12px;">
       Signal: <b style="color:#e6edf3;">{html_escape(rec['strategy_name'])}</b> ({rec['timeframe']} chart)
@@ -838,8 +873,8 @@ def main():
         if results:
             for r in results:
                 print(f"\n{'='*60}")
-                print(f"  {r['symbol']} {r['contract_type']} {r['strike']} "
-                      f"({r['expiry_guide']})")
+                print(f"  {r['options_root']} {r['strike']} {r['contract_type']} "
+                      f"({r['expiry_guide']}) — from {r['symbol']} signal")
                 print(f"  Strategy: {r['strategy_name']} ({r['timeframe']})")
                 print(f"  Score: {r['score']}/100 ({r['conviction_tier']})")
                 print(f"  Est. premium: ${r['est_entry_premium']:.2f} "

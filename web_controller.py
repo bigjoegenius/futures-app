@@ -118,6 +118,9 @@ ALLOWED_SERVICES = {
     "forex-adaptive":      "Forex adaptive book (backtest winners)",
     "forex-reels":         "Forex reels book (3 IG strategies)",
     "forex-collector":     "Forex yfinance candle collector",
+    # Saturday review (Sat 00:00 ET timer -> propose-only oneshot). The other
+    # seven saturday-review-* pairs live on the central crypto-app controller.
+    "saturday-review-futures": "Saturday review: futures (Sat 00:00 ET, propose-only)",
 }
 
 
@@ -133,8 +136,10 @@ def _svc_status(name: str) -> dict:
     if not _systemd_available():
         return {"name": name, "state": "unavailable", "desc": ALLOWED_SERVICES[name]}
     try:
+        # --user: every futures/forex/review unit on adamserver runs under
+        # joe's user manager, not the system one.
         p = subprocess.run(
-            ["systemctl", "is-active", name],
+            ["systemctl", "--user", "is-active", name],
             capture_output=True, text=True, timeout=5,
         )
         state = p.stdout.strip() or "unknown"
@@ -354,8 +359,9 @@ def api_service_action(name: str, action: str):
     if not _systemd_available():
         return jsonify({"error": "systemd not available on this host"}), 400
     try:
+        # --user (no sudo): these are user-manager units on adamserver.
         p = subprocess.run(
-            ["sudo", "systemctl", action, name],
+            ["systemctl", "--user", action, name],
             capture_output=True, text=True, timeout=15,
         )
         return jsonify({"ok": p.returncode == 0, "stdout": p.stdout, "stderr": p.stderr})

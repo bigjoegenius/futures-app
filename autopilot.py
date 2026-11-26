@@ -151,6 +151,8 @@ class AutoPilot:
         # Strip ANTHROPIC_API_KEY so the CLI always uses the OAuth subscription
         # token and never falls back to metered API spend.
         cli_env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+        # CLI counts searches in modelUsage, not server_tool_use; ENABLE_TOOL_SEARCH=false keeps WebSearch un-deferred
+        cli_env["ENABLE_TOOL_SEARCH"] = "false"
         try:
             r = subprocess.run(
                 [claude_bin, "-p", "--model", self.model_name, "--output-format", "text"],
